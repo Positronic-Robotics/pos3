@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import threading
 import time
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -140,6 +142,7 @@ class FileInfo:
     relative_path: str  # Relative path from root (empty string for root file/dir)
     size: int  # File size in bytes, 0 for directories
     is_dir: bool  # True if this represents a directory
+    modified: datetime | None = None  # Last write, to the whole second S3 keeps; None for a directory or if unknown
 
 
 def _scan_local(path: Path) -> Iterator[FileInfo]:
@@ -160,7 +163,9 @@ def _scan_local(path: Path) -> Iterator[FileInfo]:
             yield FileInfo(relative_path=relative, size=0, is_dir=True)
             stack.extend(p.iterdir())
         else:
-            yield FileInfo(relative_path=relative, size=p.stat().st_size, is_dir=False)
+            stat = p.stat()
+            modified = datetime.fromtimestamp(int(stat.st_mtime), timezone.utc)
+            yield FileInfo(relative_path=relative, size=stat.st_size, is_dir=False, modified=modified)
 
 
 def _filter_fileinfo(fileinfo_iter: Iterator[FileInfo], exclude: list[str] | None) -> Iterator[FileInfo]:
@@ -193,13 +198,19 @@ def _filter_fileinfo(fileinfo_iter: Iterator[FileInfo], exclude: list[str] | Non
             yield info
 
 
+def _written_after(source: FileInfo, target: FileInfo) -> bool:
+    return source.modified is not None and target.modified is not None and source.modified > target.modified
+
+
 def _compute_sync_diff(
     source: Iterator[FileInfo],
     target: Iterator[FileInfo],
     overwrite: list[str] | None = None,
     *,
     source_name: str = ".",
+    copy_newer: bool = False,
 ) -> tuple[list[FileInfo], list[FileInfo]]:
+    """With `copy_newer`, a same-size source file written in a later second than its target is copied too."""
     source_map: dict[str, FileInfo] = {info.relative_path: info for info in source}
     target_map: dict[str, FileInfo] = {info.relative_path: info for info in target}
 
@@ -215,6 +226,7 @@ def _compute_sync_diff(
             to_copy.append(source_info)
         elif not source_info.is_dir and (
             source_info.size != target_info.size
+            or (copy_newer and _written_after(source_info, target_info))
             or any(PurePosixPath(relative_path or source_name).match(pattern) for pattern in overwrite or [])
         ):
             to_copy.append(source_info)
@@ -605,6 +617,7 @@ class _Mirror:
             _filter_fileinfo(self._scan_s3(scan_bucket, scan_prefix, effective_profile), exclude),
             overwrite=overwrite,
             source_name=source.name,
+            copy_newer=True,
         )
         copies: list[tuple[str, str]] = []
         for info in to_copy:
@@ -818,6 +831,7 @@ class _Mirror:
                 _filter_fileinfo(self._scan_s3(scan_bucket, scan_prefix, profile), exclude),
                 overwrite=overwrite,
                 source_name=local_path.name,
+                copy_newer=True,
             )
 
             for info in to_copy:
@@ -973,7 +987,10 @@ class _Mirror:
             else:
                 if relative == "":
                     has_root_file = True
-                yield FileInfo(relative_path=relative, size=obj["Size"], is_dir=False)
+                modified = obj.get("LastModified")
+                if modified is not None:
+                    modified = modified.replace(microsecond=0)
+                yield FileInfo(relative_path=relative, size=obj["Size"], is_dir=False, modified=modified)
 
                 if "/" in relative:
                     parts = relative.split("/")
@@ -1039,6 +1056,9 @@ class _Mirror:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 client = self._get_client(profile)
                 client.download_file(bucket, key, str(target), Callback=pbar.update)
+                if info.modified is not None:
+                    # The object's time, so an upload of this tree does not take the file for a newer write.
+                    os.utime(target, (info.modified.timestamp(), info.modified.timestamp()))
         except Exception as exc:
             logger.error("Failed to put %s locally: %s", key, exc)
             raise

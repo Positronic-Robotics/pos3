@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.1] - 2026-12-12
+
+### Fixed
+- An upload now copies a same-size local file that was written in a later second than its S3 object.
+  Before, an upload compared sizes only, so a rewrite of a file at the same size stayed local, and `plan_upload` reported it as uploaded.
+  The compare uses the object's `LastModified` and the file's modification time, in whole seconds. A rewrite in the same second as the upload is not seen.
+  A remote object that is newer than the local file stays as it is. Downloads still compare sizes only.
+- A download sets the local file's modification time to the object's `LastModified`, so the upload of a `sync` tree does not copy the downloaded files back.
+  A file that an earlier version downloaded keeps its download time, so the first upload after this change copies it once.
+
 ## [0.5.0] - 2026-10-06
 
 ### Added

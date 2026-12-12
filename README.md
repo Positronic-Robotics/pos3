@@ -13,6 +13,8 @@
     - **Body**: You explicitly call `pos3.download()` to fetch files and `pos3.upload()` to register outputs.
     - **Exit**: Uploads registered output paths (mirroring local to S3).
 - **Lazy & Efficient**: Only transfers files that have changed (based on size/presence).
+  An upload also copies a same-size local file written in a later second than its S3 object.
+  A download sets the local file's modification time to the S3 object's `LastModified`, so an upload of the same tree skips it.
 - **Local Paths**: All API calls return a `pathlib.Path` to the local file/directory. If you pass a local path instead of an S3 URL, it is passed through unchanged (no copy).
 - **Background Sync**: Can optionally upload changes in the background (e.g., every 60s) for long-running jobs.
 
@@ -98,7 +100,7 @@ Registers a local path for upload. Uploads on exit and optionally in background.
 
 **Returns**: `pathlib.Path` to the local directory/file.
 
-Pass `overwrite=[".recording-attempts.sqlite", "run_metadata_*.yaml"]` to copy matching files even when the remote size matches. This selection applies to file paths relative to a directory source, or the local basename of a single-file source. Patterns use `PurePosixPath.match`, which matches from the right. A directory name does not select its contents. For example, a local `journal` file matches `"*"` or `"journal"`, even when uploaded to a different remote key. Excluded files remain excluded. The default compares file sizes. This option does not change deletion settings. `plan_upload(..., overwrite=...)` reports the same selection without transfers.
+Pass `overwrite=[".recording-attempts.sqlite", "run_metadata_*.yaml"]` to copy matching files even when the remote size matches. This selection applies to file paths relative to a directory source, or the local basename of a single-file source. Patterns use `PurePosixPath.match`, which matches from the right. A directory name does not select its contents. For example, a local `journal` file matches `"*"` or `"journal"`, even when uploaded to a different remote key. Excluded files remain excluded. The default compares file sizes and modification times. This option does not change deletion settings. `plan_upload(..., overwrite=...)` reports the same selection without transfers.
 
 ### `pos3.sync(remote, local=None, interval=300, delete_local=True, delete_remote=True, sync_on_error=False, exclude=None, profile=None, overwrite=None, upload_exclude=None)`
 

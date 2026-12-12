@@ -1,3 +1,5 @@
+import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -13,11 +15,21 @@ def storage(monkeypatch):
             self.objects = {}
             self.uploads = []
             self.deletes = []
+            # The LastModified of each object that has one; a write stamps `clock` when it is set.
+            self.modified = {}
+            self.clock = None
+
+        def _stamp(self, bucket, key):
+            if self.clock is not None:
+                self.modified[bucket, key] = self.clock
+
+        def _times(self, bucket, key):
+            return {"LastModified": self.modified[bucket, key]} if (bucket, key) in self.modified else {}
 
         def head_object(self, *, Bucket, Key):
             if (Bucket, Key) not in self.objects:
                 raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
-            return {"ContentLength": len(self.objects[Bucket, Key])}
+            return {"ContentLength": len(self.objects[Bucket, Key]), **self._times(Bucket, Key)}
 
         def get_paginator(self, operation):
             assert operation == "list_objects_v2"
@@ -26,7 +38,7 @@ def storage(monkeypatch):
         def paginate(self, *, Bucket, Prefix):
             yield {
                 "Contents": [
-                    {"Key": key, "Size": len(body)}
+                    {"Key": key, "Size": len(body), **self._times(bucket, key)}
                     for (bucket, key), body in self.objects.items()
                     if bucket == Bucket and key.startswith(Prefix)
                 ]
@@ -35,11 +47,13 @@ def storage(monkeypatch):
         def upload_file(self, filename, bucket, key, *, Callback):
             body = Path(filename).read_bytes()
             self.objects[bucket, key] = body
+            self._stamp(bucket, key)
             self.uploads.append(key)
             Callback(len(body))
 
         def put_object(self, *, Bucket, Key, Body):
             self.objects[Bucket, Key] = Body
+            self._stamp(Bucket, Key)
 
         def download_file(self, bucket, key, filename, *, Callback):
             body = self.objects[bucket, key]
@@ -272,3 +286,77 @@ def test_registered_overwrite_selection_survives_caller_list_mutation(tmp_path, 
     assert storage.objects["bucket", "run/journal"] == b"new"
     assert storage.objects["bucket", "run/other"] == b"old"
     assert storage.deletes == []
+
+
+# S3 keeps LastModified in whole seconds.
+UPLOADED = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _written_at(path: Path, when: datetime) -> None:
+    os.utime(path, (when.timestamp(), when.timestamp()))
+
+
+def test_a_same_size_rewrite_after_its_upload_is_uploaded_again(tmp_path, storage):
+    marks = tmp_path / "marks.parquet"
+    marks.write_bytes(b"frame 100")
+    _written_at(marks, UPLOADED - timedelta(seconds=5))
+    storage.clock = UPLOADED
+    with pos3.mirror(show_progress=False):
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+    marks.write_bytes(b"frame 130")
+    _written_at(marks, UPLOADED + timedelta(minutes=3))
+    with pos3.mirror(show_progress=False):
+        assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == [(str(marks), "s3://bucket/run/marks.parquet")]
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+    assert storage.uploads == ["run/marks.parquet", "run/marks.parquet"]
+    assert storage.objects["bucket", "run/marks.parquet"] == b"frame 130"
+
+
+def test_a_file_written_in_the_second_of_its_upload_is_not_uploaded_again(tmp_path, storage):
+    episode = tmp_path / "episode.parquet"
+    episode.write_bytes(b"recording")
+    _written_at(episode, UPLOADED + timedelta(milliseconds=600))
+    storage.clock = UPLOADED
+    with pos3.mirror(show_progress=False):
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+    with pos3.mirror(show_progress=False):
+        assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == []
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+    assert storage.uploads == ["run/episode.parquet"]
+
+
+def test_a_same_size_remote_object_newer_than_the_local_file_is_kept(tmp_path, storage):
+    local = tmp_path / "journal"
+    local.write_bytes(b"local")
+    _written_at(local, UPLOADED - timedelta(minutes=1))
+    storage.objects["bucket", "run/journal"] = b"other"
+    storage.modified["bucket", "run/journal"] = UPLOADED
+    with pos3.mirror(show_progress=False):
+        assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == []
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+    assert storage.uploads == []
+    assert storage.objects["bucket", "run/journal"] == b"other"
+
+
+def test_a_same_size_download_still_keeps_the_older_local_file(tmp_path, storage):
+    local = tmp_path / "journal"
+    local.write_bytes(b"local")
+    _written_at(local, UPLOADED - timedelta(minutes=1))
+    storage.objects["bucket", "run/journal"] = b"other"
+    storage.modified["bucket", "run/journal"] = UPLOADED
+    with pos3.mirror(show_progress=False):
+        pos3.download("s3://bucket/run/", local=tmp_path, delete=False)
+    assert local.read_bytes() == b"local"
+
+
+def test_files_that_sync_downloads_are_not_uploaded_back(tmp_path, storage):
+    storage.objects["bucket", "run/episode/video.mp4"] = b"recorded elsewhere"
+    storage.modified["bucket", "run/episode/video.mp4"] = UPLOADED - timedelta(days=30)
+    storage.clock = UPLOADED
+    with pos3.mirror(show_progress=False):
+        local = pos3.sync("s3://bucket/run/", tmp_path, interval=None, delete_remote=False)
+        downloaded = local / "episode" / "video.mp4"
+        assert downloaded.read_bytes() == b"recorded elsewhere"
+        assert downloaded.stat().st_mtime == (UPLOADED - timedelta(days=30)).timestamp()
+        assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == []
+    assert storage.uploads == []
