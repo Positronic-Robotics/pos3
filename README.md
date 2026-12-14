@@ -13,8 +13,7 @@
     - **Body**: You explicitly call `pos3.download()` to fetch files and `pos3.upload()` to register outputs.
     - **Exit**: Uploads registered output paths (mirroring local to S3).
 - **Lazy & Efficient**: Only transfers files that have changed (based on size/presence).
-  An upload also copies a same-size local file written in a later second than its S3 object.
-  A download sets the local file's modification time to the S3 object's `LastModified`, so an upload of the same tree skips it.
+  An upload also copies a same-size file that changed after the mirror last uploaded it or found it in sync (see [Same-size files](#same-size-files)).
 - **Local Paths**: All API calls return a `pathlib.Path` to the local file/directory. If you pass a local path instead of an S3 URL, it is passed through unchanged (no copy).
 - **Background Sync**: Can optionally upload changes in the background (e.g., every 60s) for long-running jobs.
 
@@ -100,7 +99,23 @@ Registers a local path for upload. Uploads on exit and optionally in background.
 
 **Returns**: `pathlib.Path` to the local directory/file.
 
-Pass `overwrite=[".recording-attempts.sqlite", "run_metadata_*.yaml"]` to copy matching files even when the remote size matches. This selection applies to file paths relative to a directory source, or the local basename of a single-file source. Patterns use `PurePosixPath.match`, which matches from the right. A directory name does not select its contents. For example, a local `journal` file matches `"*"` or `"journal"`, even when uploaded to a different remote key. Excluded files remain excluded. The default compares file sizes and modification times. This option does not change deletion settings. `plan_upload(..., overwrite=...)` reports the same selection without transfers.
+Pass `overwrite=[".recording-attempts.sqlite", "run_metadata_*.yaml"]` to copy matching files even when the remote size matches. This selection applies to file paths relative to a directory source, or the local basename of a single-file source. Patterns use `PurePosixPath.match`, which matches from the right. A directory name does not select its contents. For example, a local `journal` file matches `"*"` or `"journal"`, even when uploaded to a different remote key. Excluded files remain excluded. Without `overwrite`, a same-size file is copied only as [Same-size files](#same-size-files) says. This option does not change deletion settings. `plan_upload(..., overwrite=...)` reports the same selection without transfers.
+
+#### Same-size files
+
+An upload copies a file that S3 does not have, or has at another size. It also copies a same-size file that changed after the mirror took it to match its object. The mirror keeps a record in memory, for each local file and object:
+
+- After it uploads a file, it records the file's `st_mtime_ns` as its scan read it before the upload. The first listing that starts after the upload ends adds the object's ETag.
+- When it first finds a file at the size of its object, it takes the two to match, as the size compare does, and records the file's `st_mtime_ns` and the object's ETag.
+
+A later upload copies the same-size file when its `st_mtime_ns` differs from the record and the listed ETag is the recorded one, or the record has no ETag yet. If the ETag differs, another writer replaced the object, and the upload keeps it. The compare reads local time only against local time and an S3 ETag only against an S3 ETag, so it does not depend on the two clocks. It uses no extra request: the scan and the listing return both values. It reads the ETag as an opaque value, which is not always an MD5 (for example, for a multipart upload).
+
+Limits:
+- The record lives in the mirror. A new `mirror()` context starts with no record, so its first upload compares sizes only. A same-size change made before a mirror first finds the file is not seen.
+- A change that keeps the file's size and `st_mtime_ns` is not seen.
+- If another writer replaces the object before the first listing after the upload, the mirror takes that object as its own upload.
+- After another writer replaces an object, the mirror keeps it for each later same-size change of the file. A change of size, or a new mirror, ends this.
+- `plan_upload` reads the record and does not change it. A download compares sizes only.
 
 ### `pos3.sync(remote, local=None, interval=300, delete_local=True, delete_remote=True, sync_on_error=False, exclude=None, profile=None, overwrite=None, upload_exclude=None)`
 

@@ -7,53 +7,68 @@ from botocore.exceptions import ClientError
 
 import pos3
 
+# The clock of the S3 store. A test sets the local clock apart from it.
+S3_CLOCK = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+class _Objects(dict):
+    """The objects of the store. Each write gets a new ETag that is no MD5 of the body, as for a multipart upload."""
+
+    def __init__(self):
+        super().__init__()
+        self.etags = {}
+        self._writes = 0
+
+    def __setitem__(self, location, body):
+        super().__setitem__(location, body)
+        self._writes += 1
+        self.etags[location] = f'"{self._writes:032x}-2"'
+
 
 @pytest.fixture
 def storage(monkeypatch):
     class Storage:
         def __init__(self):
-            self.objects = {}
+            self.objects = _Objects()
             self.uploads = []
             self.deletes = []
-            # The LastModified of each object that has one; a write stamps `clock` when it is set.
-            self.modified = {}
-            self.clock = None
+            # Runs after an upload reads the file and before the object changes.
+            self.during_upload = None
+            # Runs after a listing reads the objects and before it returns them.
+            self.during_listing = None
 
-        def _stamp(self, bucket, key):
-            if self.clock is not None:
-                self.modified[bucket, key] = self.clock
-
-        def _times(self, bucket, key):
-            return {"LastModified": self.modified[bucket, key]} if (bucket, key) in self.modified else {}
+        def _listed(self, bucket, key):
+            return {"ETag": self.objects.etags[bucket, key], "LastModified": S3_CLOCK}
 
         def head_object(self, *, Bucket, Key):
             if (Bucket, Key) not in self.objects:
                 raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
-            return {"ContentLength": len(self.objects[Bucket, Key]), **self._times(Bucket, Key)}
+            return {"ContentLength": len(self.objects[Bucket, Key]), **self._listed(Bucket, Key)}
 
         def get_paginator(self, operation):
             assert operation == "list_objects_v2"
             return self
 
         def paginate(self, *, Bucket, Prefix):
-            yield {
-                "Contents": [
-                    {"Key": key, "Size": len(body), **self._times(bucket, key)}
-                    for (bucket, key), body in self.objects.items()
-                    if bucket == Bucket and key.startswith(Prefix)
-                ]
-            }
+            contents = [
+                {"Key": key, "Size": len(body), **self._listed(bucket, key)}
+                for (bucket, key), body in self.objects.items()
+                if bucket == Bucket and key.startswith(Prefix)
+            ]
+            if self.during_listing is not None:
+                self.during_listing()
+            yield {"Contents": contents}
 
         def upload_file(self, filename, bucket, key, *, Callback):
             body = Path(filename).read_bytes()
+            if self.during_upload is not None:
+                self.during_upload()
             self.objects[bucket, key] = body
-            self._stamp(bucket, key)
             self.uploads.append(key)
             Callback(len(body))
 
         def put_object(self, *, Bucket, Key, Body):
             self.objects[Bucket, Key] = Body
-            self._stamp(Bucket, Key)
 
         def download_file(self, bucket, key, filename, *, Callback):
             body = self.objects[bucket, key]
@@ -288,75 +303,128 @@ def test_registered_overwrite_selection_survives_caller_list_mutation(tmp_path, 
     assert storage.deletes == []
 
 
-# S3 keeps LastModified in whole seconds.
-UPLOADED = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+LOCAL_CLOCKS = {
+    "local-clock-in-step-with-s3": S3_CLOCK,
+    "local-clock-ten-years-behind-s3": S3_CLOCK - timedelta(days=3652),
+    "local-clock-ten-years-ahead-of-s3": S3_CLOCK + timedelta(days=3652),
+}
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
-def _written_at(path: Path, when: datetime) -> None:
-    os.utime(path, (when.timestamp(), when.timestamp()))
+def _written(path: Path, body: bytes, when: datetime) -> None:
+    path.write_bytes(body)
+    ns = (when - EPOCH) // timedelta(microseconds=1) * 1000
+    os.utime(path, ns=(ns, ns))
 
 
-def test_a_same_size_rewrite_after_its_upload_is_uploaded_again(tmp_path, storage):
+def _sync_uploads() -> None:
+    """One sync of every registered upload, as the interval thread of the active mirror runs it."""
+    mirror = pos3._require_active_mirror()
+    with mirror._sync_lock:
+        mirror._sync_uploads(list(mirror._uploads.values()))
+
+
+@pytest.mark.parametrize("local_clock", LOCAL_CLOCKS.values(), ids=LOCAL_CLOCKS.keys())
+def test_a_same_size_rewrite_after_its_upload_is_uploaded_again(tmp_path, storage, local_clock):
     marks = tmp_path / "marks.parquet"
-    marks.write_bytes(b"frame 100")
-    _written_at(marks, UPLOADED - timedelta(seconds=5))
-    storage.clock = UPLOADED
+    _written(marks, b"frame 100", local_clock)
     with pos3.mirror(show_progress=False):
         pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
-    marks.write_bytes(b"frame 130")
-    _written_at(marks, UPLOADED + timedelta(minutes=3))
-    with pos3.mirror(show_progress=False):
+        _sync_uploads()
+        # One millisecond later: the same second and the same size.
+        _written(marks, b"frame 130", local_clock + timedelta(milliseconds=1))
         assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == [(str(marks), "s3://bucket/run/marks.parquet")]
-        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+        _sync_uploads()
+        assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == []
     assert storage.uploads == ["run/marks.parquet", "run/marks.parquet"]
     assert storage.objects["bucket", "run/marks.parquet"] == b"frame 130"
 
 
-def test_a_file_written_in_the_second_of_its_upload_is_not_uploaded_again(tmp_path, storage):
-    episode = tmp_path / "episode.parquet"
-    episode.write_bytes(b"recording")
-    _written_at(episode, UPLOADED + timedelta(milliseconds=600))
-    storage.clock = UPLOADED
+@pytest.mark.parametrize("local_clock", LOCAL_CLOCKS.values(), ids=LOCAL_CLOCKS.keys())
+def test_an_unchanged_file_is_uploaded_once(tmp_path, storage, local_clock):
+    _written(tmp_path / "video.mp4", b"frames", local_clock)
     with pos3.mirror(show_progress=False):
         pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
-    with pos3.mirror(show_progress=False):
+        _sync_uploads()
         assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == []
-        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
-    assert storage.uploads == ["run/episode.parquet"]
+        _sync_uploads()
+    assert storage.uploads == ["run/video.mp4"]
 
 
-def test_a_same_size_remote_object_newer_than_the_local_file_is_kept(tmp_path, storage):
-    local = tmp_path / "journal"
-    local.write_bytes(b"local")
-    _written_at(local, UPLOADED - timedelta(minutes=1))
-    storage.objects["bucket", "run/journal"] = b"other"
-    storage.modified["bucket", "run/journal"] = UPLOADED
+def test_a_rewrite_during_its_upload_is_uploaded_again(tmp_path, storage):
+    marks = tmp_path / "marks.parquet"
+    _written(marks, b"frame 100", S3_CLOCK)
+    storage.during_upload = lambda: _written(marks, b"frame 130", S3_CLOCK + timedelta(milliseconds=1))
     with pos3.mirror(show_progress=False):
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+        _sync_uploads()
+        storage.during_upload = None
+        assert storage.objects["bucket", "run/marks.parquet"] == b"frame 100"
+        _sync_uploads()
+    assert storage.uploads == ["run/marks.parquet", "run/marks.parquet"]
+    assert storage.objects["bucket", "run/marks.parquet"] == b"frame 130"
+
+
+def test_a_same_size_file_the_mirror_found_is_uploaded_once_it_changes(tmp_path, storage):
+    storage.objects["bucket", "run/marks.parquet"] = b"frame 100"
+    with pos3.mirror(show_progress=False):
+        local = pos3.sync("s3://bucket/run/", tmp_path, interval=None, delete_remote=False)
+        marks = local / "marks.parquet"
+        _sync_uploads()
+        assert storage.uploads == []
+        _written(marks, b"frame 130", S3_CLOCK - timedelta(days=3652))
+        assert pos3.plan_upload("s3://bucket/run/", local).to_copy == [(str(marks), "s3://bucket/run/marks.parquet")]
+        _sync_uploads()
+    assert storage.uploads == ["run/marks.parquet"]
+    assert storage.objects["bucket", "run/marks.parquet"] == b"frame 130"
+
+
+def test_an_object_another_writer_replaced_after_the_upload_is_kept(tmp_path, storage):
+    notes = tmp_path / "notes"
+    _written(notes, b"local 1", S3_CLOCK)
+    with pos3.mirror(show_progress=False):
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+        _sync_uploads()
+        # The first listing after the upload reads the ETag of the uploaded object.
+        _sync_uploads()
+        storage.objects["bucket", "run/notes"] = b"other 1"
+        _written(notes, b"local 2", S3_CLOCK + timedelta(seconds=1))
         assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == []
-        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
-    assert storage.uploads == []
-    assert storage.objects["bucket", "run/journal"] == b"other"
+        _sync_uploads()
+    assert storage.uploads == ["run/notes"]
+    assert storage.objects["bucket", "run/notes"] == b"other 1"
 
 
-def test_a_same_size_download_still_keeps_the_older_local_file(tmp_path, storage):
-    local = tmp_path / "journal"
-    local.write_bytes(b"local")
-    _written_at(local, UPLOADED - timedelta(minutes=1))
-    storage.objects["bucket", "run/journal"] = b"other"
-    storage.modified["bucket", "run/journal"] = UPLOADED
+def test_an_upload_during_the_listing_of_another_sync_does_not_hide_a_later_rewrite(tmp_path, storage):
+    marks = tmp_path / "marks.parquet"
+    _written(marks, b"frame 100", S3_CLOCK)
     with pos3.mirror(show_progress=False):
-        pos3.download("s3://bucket/run/", local=tmp_path, delete=False)
-    assert local.read_bytes() == b"local"
+        pos3.upload("s3://bucket/run/", tmp_path, interval=None, delete=False)
+        mirror = pos3._require_active_mirror()
+        registrations = list(mirror._uploads.values())
+        _sync_uploads()
+        _sync_uploads()
+        _written(marks, b"frame 130", S3_CLOCK + timedelta(seconds=1))
+
+        def other_sync():
+            storage.during_listing = None
+            mirror._sync_uploads(registrations)
+
+        # The other sync uploads the rewrite after this sync read its listing.
+        storage.during_listing = other_sync
+        _sync_uploads()
+        assert storage.uploads == ["run/marks.parquet", "run/marks.parquet"]
+        _sync_uploads()
+        _written(marks, b"frame 160", S3_CLOCK + timedelta(seconds=2))
+        _sync_uploads()
+    assert storage.objects["bucket", "run/marks.parquet"] == b"frame 160"
 
 
 def test_files_that_sync_downloads_are_not_uploaded_back(tmp_path, storage):
     storage.objects["bucket", "run/episode/video.mp4"] = b"recorded elsewhere"
-    storage.modified["bucket", "run/episode/video.mp4"] = UPLOADED - timedelta(days=30)
-    storage.clock = UPLOADED
     with pos3.mirror(show_progress=False):
         local = pos3.sync("s3://bucket/run/", tmp_path, interval=None, delete_remote=False)
-        downloaded = local / "episode" / "video.mp4"
-        assert downloaded.read_bytes() == b"recorded elsewhere"
-        assert downloaded.stat().st_mtime == (UPLOADED - timedelta(days=30)).timestamp()
-        assert pos3.plan_upload("s3://bucket/run/", tmp_path).to_copy == []
+        assert (local / "episode" / "video.mp4").read_bytes() == b"recorded elsewhere"
+        assert pos3.plan_upload("s3://bucket/run/", local).to_copy == []
+        _sync_uploads()
     assert storage.uploads == []

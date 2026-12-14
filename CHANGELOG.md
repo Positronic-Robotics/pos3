@@ -1,14 +1,14 @@
 # Changelog
 
-## [0.5.1] - 2026-12-12
+## [0.5.1] - 2026-12-14
 
 ### Fixed
-- An upload now copies a same-size local file that was written in a later second than its S3 object.
-  Before, an upload compared sizes only, so a rewrite of a file at the same size stayed local, and `plan_upload` reported it as uploaded.
-  The compare uses the object's `LastModified` and the file's modification time, in whole seconds. A rewrite in the same second as the upload is not seen.
-  A remote object that is newer than the local file stays as it is. Downloads still compare sizes only.
-- A download sets the local file's modification time to the object's `LastModified`, so the upload of a `sync` tree does not copy the downloaded files back.
-  A file that an earlier version downloaded keeps its download time, so the first upload after this change copies it once.
+- An upload now copies a same-size file that changed after the mirror uploaded it or found it in sync.
+  Before, an upload compared sizes only, so a rewrite of a file at the same size stayed local, and `plan_upload` reported nothing to copy.
+  The mirror records each file's `st_mtime_ns` and its object's ETag, and compares a later scan with the record: local time with local time, ETag with ETag.
+  It never compares a local time with an S3 time, so a local clock ahead of or behind the S3 clock does not change the result.
+  An object that another writer replaced after the upload stays. The record lives in the mirror, so a new mirror compares sizes only until it finds each file.
+  Downloads still compare sizes only.
 
 ## [0.5.0] - 2026-10-06
 
