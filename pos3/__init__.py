@@ -140,6 +140,8 @@ class FileInfo:
     relative_path: str  # Relative path from root (empty string for root file/dir)
     size: int  # File size in bytes, 0 for directories
     is_dir: bool  # True if this represents a directory
+    mtime_ns: int | None = None  # st_mtime_ns of a local file; None for an S3 object or a directory
+    etag: str | None = None  # ETag of an S3 object, where the store lists one; None for a local file or a directory
 
 
 def _scan_local(path: Path) -> Iterator[FileInfo]:
@@ -160,7 +162,8 @@ def _scan_local(path: Path) -> Iterator[FileInfo]:
             yield FileInfo(relative_path=relative, size=0, is_dir=True)
             stack.extend(p.iterdir())
         else:
-            yield FileInfo(relative_path=relative, size=p.stat().st_size, is_dir=False)
+            stat = p.stat()
+            yield FileInfo(relative_path=relative, size=stat.st_size, is_dir=False, mtime_ns=stat.st_mtime_ns)
 
 
 def _filter_fileinfo(fileinfo_iter: Iterator[FileInfo], exclude: list[str] | None) -> Iterator[FileInfo]:
@@ -199,7 +202,9 @@ def _compute_sync_diff(
     overwrite: list[str] | None = None,
     *,
     source_name: str = ".",
+    rewritten: Callable[[FileInfo, FileInfo], bool] | None = None,
 ) -> tuple[list[FileInfo], list[FileInfo]]:
+    """A same-size source file is copied where `overwrite` selects it or `rewritten(source, target)` holds."""
     source_map: dict[str, FileInfo] = {info.relative_path: info for info in source}
     target_map: dict[str, FileInfo] = {info.relative_path: info for info in target}
 
@@ -216,6 +221,7 @@ def _compute_sync_diff(
         elif not source_info.is_dir and (
             source_info.size != target_info.size
             or any(PurePosixPath(relative_path or source_name).match(pattern) for pattern in overwrite or [])
+            or (rewritten is not None and rewritten(source_info, target_info))
         ):
             to_copy.append(source_info)
 
@@ -224,6 +230,22 @@ def _compute_sync_diff(
             to_delete.append(target_info)
 
     return to_copy, to_delete
+
+
+@dataclass(frozen=True)
+class _InSync:
+    """A local file and its S3 object as they were when the mirror last took them to hold the same bytes."""
+
+    mtime_ns: int  # st_mtime_ns of the file
+    etag: str | None  # ETag of the object; None until a listing after the upload shows it, or where S3 lists none
+    uploaded_ns: int | None = None  # time.monotonic_ns() at the end of the upload; None for a pair found in sync
+
+    def awaits_etag_from(self, listing_started_ns: int) -> bool:
+        """Whether this upload has no ETag yet and ended before the listing that started at `listing_started_ns`.
+
+        A listing that started before the upload ended can show the object that the upload replaced.
+        """
+        return self.etag is None and self.uploaded_ns is not None and self.uploaded_ns < listing_started_ns
 
 
 @dataclass
@@ -315,6 +337,9 @@ class _Mirror:
         self._downloads: dict[tuple[str, Profile | None], _DownloadRegistration] = {}
         self._uploads: dict[tuple[str, Profile | None], _UploadRegistration] = {}
         self._lock = threading.RLock()
+        # By (local file, profile, bucket, key): the pair as it was when the mirror last took it to match.
+        self._in_sync: dict[tuple[Path, Profile | None, str, str], _InSync] = {}
+        self._in_sync_lock = threading.Lock()
         # One upload sync at a time: the stop's 60 s join can return while a capped background sync still runs.
         self._sync_lock = threading.Lock()
         self._upload_limiter = (
@@ -605,6 +630,7 @@ class _Mirror:
             _filter_fileinfo(self._scan_s3(scan_bucket, scan_prefix, effective_profile), exclude),
             overwrite=overwrite,
             source_name=source.name,
+            rewritten=self._rewritten(source, effective_profile, bucket, out_prefix, listing_started_ns=None),
         )
         copies: list[tuple[str, str]] = []
         for info in to_copy:
@@ -813,11 +839,15 @@ class _Mirror:
             logger.debug("Syncing upload: %s from %s (delete=%s)", remote, local_path, delete)
             scan_bucket, scan_prefix = _parse_s3_url(remote)
             bucket, out_prefix = _parse_s3_url(_normalize_s3_url(remote))
+            listing_started_ns = time.monotonic_ns()
             to_copy, to_delete = _compute_sync_diff(
                 _filter_fileinfo(_scan_local(local_path), exclude),
                 _filter_fileinfo(self._scan_s3(scan_bucket, scan_prefix, profile), exclude),
                 overwrite=overwrite,
                 source_name=local_path.name,
+                rewritten=self._rewritten(
+                    local_path, profile, bucket, out_prefix, listing_started_ns=listing_started_ns
+                ),
             )
 
             for info in to_copy:
@@ -855,6 +885,31 @@ class _Mirror:
                         desc=f"Deleting in {remote}",
                     )
                 _process_futures(iterator, "Delete")
+
+    def _rewritten(
+        self, source: Path, profile: Profile | None, bucket: str, out_prefix: str, *, listing_started_ns: int | None
+    ) -> Callable[[FileInfo, FileInfo], bool]:
+        """Whether a same-size file under `source` changed since the mirror last took it to match its object.
+
+        It compares the file's mtime with the recorded mtime and the object's ETag with the recorded ETag, so it
+        never reads the local clock against the S3 clock. A pair with no record matches, as the size compare takes
+        it. With `listing_started_ns`, the monotonic time before the S3 listing of this compare, it records each pair it
+        takes to match, and the ETag of each upload that ended before that listing.
+        """
+
+        def rewritten(local: FileInfo, remote: FileInfo) -> bool:
+            file = source / local.relative_path if local.relative_path else source
+            pair = (file, profile, bucket, _make_s3_key(out_prefix, local))
+            with self._in_sync_lock:  # one keyed read and write
+                known = self._in_sync.get(pair)
+                if known is not None and known.mtime_ns != local.mtime_ns:
+                    # Another ETag is another writer's object, which stays: no clock orders it and the local write.
+                    return known.etag is None or known.etag == remote.etag
+                if listing_started_ns is not None and (known is None or known.awaits_etag_from(listing_started_ns)):
+                    self._in_sync[pair] = _InSync(local.mtime_ns, remote.etag)
+            return False
+
+        return rewritten
 
     def _perform_download(
         self,
@@ -973,7 +1028,7 @@ class _Mirror:
             else:
                 if relative == "":
                     has_root_file = True
-                yield FileInfo(relative_path=relative, size=obj["Size"], is_dir=False)
+                yield FileInfo(relative_path=relative, size=obj["Size"], is_dir=False, etag=obj.get("ETag"))
 
                 if "/" in relative:
                     parts = relative.split("/")
@@ -1003,6 +1058,10 @@ class _Mirror:
             else:
                 file_path = local_path / info.relative_path if info.relative_path else local_path
                 client.upload_file(str(file_path), bucket, key, Callback=self._upload_callback(pbar))
+                # The mtime that the scan read before the upload, so a write during the upload counts as a change.
+                uploaded = _InSync(info.mtime_ns, etag=None, uploaded_ns=time.monotonic_ns())
+                with self._in_sync_lock:  # one keyed write
+                    self._in_sync[file_path, profile, bucket, key] = uploaded
         except Exception as exc:
             logger.error("Failed to put %s to %s/%s: %s", local_path, bucket, key, exc)
             raise
